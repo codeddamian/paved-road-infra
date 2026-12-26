@@ -1,0 +1,4 @@
+# Copy to backend.hcl (git-ignored) and fill in from the bootstrap outputs:
+#   cd bootstrap && terraform output
+bucket     = "paved-road-tfstate-<account-id>"
+kms_key_id = "arn:aws:kms:eu-north-1:<account-id>:key/<key-id>"

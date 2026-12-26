@@ -1,0 +1,10 @@
+# Accepted risks for `trivy config`. Each entry needs a reason and an expiry date,
+# so an exception can't quietly become permanent.
+misconfigurations:
+  - id: AWS-0104
+    paths:
+      - "**/node_groups.tf"
+    statement: >-
+      EKS nodes need outbound internet (through the NAT gateway) to pull images and reach AWS APIs.
+      Revisit by adding VPC endpoints (ECR, S3, STS) and an egress proxy, then narrowing this rule.
+    expired_at: 2027-06-30
