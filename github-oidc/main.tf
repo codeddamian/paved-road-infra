@@ -37,12 +37,6 @@ variable "region" {
   default     = "eu-north-1"
 }
 
-variable "github_repo" {
-  description = "The only repo allowed to assume these roles (owner/name)."
-  type        = string
-  default     = "codeddamian/paved-road-infra"
-}
-
 data "aws_caller_identity" "current" {}
 
 locals {
@@ -76,7 +70,7 @@ data "aws_iam_policy_document" "plan_trust" {
     condition {
       test     = "StringEquals" # exact match, no wildcards: other repos and branches are refused
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:pull_request"]
+      values   = ["${var.github_sub_prefix}:pull_request"]
     }
   }
 }
@@ -117,4 +111,14 @@ resource "aws_iam_role_policy" "plan_state" {
 output "plan_role_arn" {
   description = "Set as the GitHub repo variable AWS_PLAN_ROLE_ARN."
   value       = aws_iam_role.plan.arn
+}
+
+# GitHub puts permanent IDs in the token's "sub" (immutable subject):
+# repo:<owner>@<owner_id>/<repo>@<repo_id>. Matching the IDs (not just the names) means a
+# deleted-and-recreated repo with the same name can never use this role.
+# Check it with: gh api repos/codeddamian/paved-road-infra/actions/oidc/customization/sub
+variable "github_sub_prefix" {
+  description = "The token's sub prefix for this repo (immutable owner and repo IDs)."
+  type        = string
+  default     = "repo:codeddamian@84016219/paved-road-infra@1513085799"
 }
