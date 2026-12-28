@@ -1,6 +1,5 @@
 # Paved Road infra CI: every PR proves the Terraform is formatted, valid, linted and free of
-# HIGH/CRITICAL misconfigurations. No AWS credentials here: nothing is planned or applied yet.
-# (Next: an OIDC role so PRs also post a `terraform plan`, and `apply` runs only from main.)
+# HIGH/CRITICAL misconfigurations. PRs from this repo also get a read-only `terraform plan` via GitHub OIDC (no stored keys).
 # Every third-party action is pinned to a full commit SHA.
 name: terraform
 
@@ -36,7 +35,7 @@ jobs:
         run: terraform fmt -recursive -check -diff
       - name: terraform validate (each stack, no backend = no AWS needed)
         run: |
-          for stack in bootstrap envs/dev; do
+          for stack in bootstrap github-oidc envs/dev; do
             echo "::group::$stack"
             terraform -chdir="$stack" init -backend=false
             terraform -chdir="$stack" validate
@@ -82,3 +81,69 @@ jobs:
             --skip-dirs '**/examples' \
             --ignorefile .trivyignore.yaml \
             .
+
+  plan:
+    name: plan (dev)
+    # Only on PRs from this repo. Fork PRs get no OIDC token anyway; this skips them cleanly.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: [validate, lint, security]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write      # lets this job ask GitHub for an OIDC token (the "ID card")
+      pull-requests: write # lets it post the plan summary on the PR
+    env:
+      AWS_REGION: eu-north-1
+      AWS_ROLE_ARN: ${{ vars.AWS_PLAN_ROLE_ARN }}                         # the read-only role
+      AWS_ROLE_SESSION_NAME: gh-${{ github.run_id }}-${{ github.run_attempt }} # shows up in CloudTrail
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
+      TF_VAR_admin_cidrs: ${{ secrets.ADMIN_CIDRS }} # a secret: public repo, and it's your home IP
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+      - name: Hide the admin IP in logs
+        run: |
+          for cidr in $(echo "$TF_VAR_admin_cidrs" | jq -r '.[]'); do
+            echo "::add-mask::$cidr"
+            echo "::add-mask::${cidr%/*}"
+          done
+      - name: terraform init + plan (logs in to AWS with OIDC, no stored keys)
+        id: plan
+        working-directory: envs/dev
+        run: |
+          # Ask GitHub for a fresh ID token made for AWS STS. Terraform's AWS SDK swaps it for
+          # 1-hour credentials by itself (AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE).
+          export AWS_WEB_IDENTITY_TOKEN_FILE="$RUNNER_TEMP/oidc-token"
+          get_token() {
+            curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+          }
+          get_token
+          terraform init -input=false \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="kms_key_id=$TF_STATE_KMS_KEY_ARN"
+          get_token # tokens are short-lived: fetch a new one for the plan
+          # The full plan goes to a file, not the public log. Only the summary line is printed.
+          terraform plan -input=false -no-color -lock-timeout=2m -out=tfplan > plan.txt 2>&1 || { tail -n 30 plan.txt; exit 1; }
+          grep -E '^(Plan:|No changes)' plan.txt | tee summary.txt
+      - name: Post the plan summary on the PR
+        if: always() && steps.plan.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          {
+            echo "### terraform plan (dev): ${OUTCOME}"
+            echo
+            if [ -s envs/dev/summary.txt ]; then cat envs/dev/summary.txt; else echo "Plan failed: see the job log."; fi
+            echo
+            echo "_Read-only role via GitHub OIDC (no stored AWS keys). Run ${GITHUB_RUN_ID}._"
+          } > comment.md
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file comment.md --edit-last --create-if-none
